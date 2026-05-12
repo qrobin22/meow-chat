@@ -14,8 +14,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import * as ImagePicker from 'expo-image-picker';
 import { Image } from 'expo-image';
-import { breedDatabase, findBreed } from '../src/data/breeds';
-import { BreedInfo, EvaluationDimension, ScanResult } from '../src/types';
+import { ScanResult } from '../src/types';
 
 const { width } = Dimensions.get('window');
 const PRIMARY = '#FF6B6B';
@@ -23,47 +22,67 @@ const TEXT = '#2D3436';
 const TEXT_SECONDARY = '#636E72';
 const TEXT_TERTIARY = '#B2BEC3';
 
-/**
- * 模拟品种识别：
- * 从品种库中随机选一个品种，然后对其评估维度做随机打分（偏向中高分）。
- */
-function simulateRecognition(imageUri: string): Promise<ScanResult> {
-  return new Promise((resolve) => {
-    setTimeout(() => {
-      const breed = breedDatabase[Math.floor(Math.random() * breedDatabase.length)];
-      const confidence = 65 + Math.floor(Math.random() * 30); // 65-95
-
-      const dimensions: EvaluationDimension[] = breed.evaluationDimensions.map((dim) => {
-        const baseScore = 55 + Math.floor(Math.random() * 40); // 55-95
-        const score = Math.min(100, Math.max(40, baseScore));
-        const comments = [
-          '品相优秀，接近品种标准',
-          '表现良好，稍有提升空间',
-          '符合品种特征，中上水平',
-          '该维度表现突出',
-          '基本达标，可继续优化',
-        ];
-        return {
-          ...dim,
-          score,
-          comment: comments[Math.floor(Math.random() * comments.length)],
-        };
-      });
-
-      const overallScore = Math.round(
-        dimensions.reduce((sum, d) => sum + d.score * d.weight, 0)
-      );
-
-      resolve({
-        breed,
-        confidence,
-        dimensions,
-        overallScore,
-        imageUri,
-      });
-    }, 1800 + Math.random() * 1200);
-  });
+// ── 服务端配置 ──────────────────────────────────────────
+// Web 环境自动使用当前访问地址的主机名 + 后端端口 3000
+// 原生环境开发时改为局域网 IP（手机和电脑需在同一 WiFi）
+function getApiBase(): string {
+  if (typeof window !== 'undefined' && window.location) {
+    const hostname = window.location.hostname;
+    return `http://${hostname}:3000`;
+  }
+  return __DEV__
+    ? 'http://localhost:3000'
+    : 'https://your-server.com';
 }
+const API_BASE = getApiBase();
+
+// ── API 调用 ────────────────────────────────────────────
+
+async function apiRecognize(
+  imageUri: string,
+): Promise<Omit<ScanResult, 'imageUri'>> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 40_000);
+
+  try {
+    // 将图片 URI 转为 Blob
+    const imgResp = await fetch(imageUri);
+    const blob = await imgResp.blob();
+
+    const form = new FormData();
+    form.append('image', blob, 'cat.jpg');
+
+    const res = await fetch(`${API_BASE}/api/recognize`, {
+      method: 'POST',
+      body: form,
+      signal: controller.signal,
+    });
+
+    clearTimeout(timeout);
+
+    if (!res.ok) {
+      let msg = `服务器错误 (${res.status})`;
+      try {
+        const errBody = await res.json();
+        msg = errBody.error || msg;
+      } catch { /* ignore */ }
+      throw new Error(msg);
+    }
+
+    return await res.json();
+  } catch (err: any) {
+    clearTimeout(timeout);
+    if (err.name === 'AbortError') {
+      throw new Error('识别超时，请检查网络后重试');
+    }
+    if (err.message?.includes('Network request failed')) {
+      throw new Error('无法连接识别服务\n请确认服务端已启动且 API_BASE 配置正确');
+    }
+    throw err;
+  }
+}
+
+// ── 组件 ────────────────────────────────────────────────
 
 export default function ScanScreen() {
   const router = useRouter();
@@ -72,51 +91,53 @@ export default function ScanScreen() {
   const scanAnim = useRef(new Animated.Value(0)).current;
   const pulseAnim = useRef(new Animated.Value(1)).current;
 
-  // Scanning animation
+  // 扫描动画
   useEffect(() => {
-    if (analyzing) {
-      const anim = Animated.loop(
-        Animated.sequence([
-          Animated.timing(scanAnim, {
-            toValue: 1,
-            duration: 1500,
-            easing: Easing.linear,
-            useNativeDriver: true,
-          }),
-          Animated.timing(scanAnim, {
-            toValue: 0,
-            duration: 1500,
-            easing: Easing.linear,
-            useNativeDriver: true,
-          }),
-        ])
-      );
-      anim.start();
+    if (!analyzing) return;
 
-      const pulse = Animated.loop(
-        Animated.sequence([
-          Animated.timing(pulseAnim, {
-            toValue: 1.08,
-            duration: 600,
-            easing: Easing.inOut(Easing.ease),
-            useNativeDriver: true,
-          }),
-          Animated.timing(pulseAnim, {
-            toValue: 1,
-            duration: 600,
-            easing: Easing.inOut(Easing.ease),
-            useNativeDriver: true,
-          }),
-        ])
-      );
-      pulse.start();
+    const anim = Animated.loop(
+      Animated.sequence([
+        Animated.timing(scanAnim, {
+          toValue: 1,
+          duration: 1500,
+          easing: Easing.linear,
+          useNativeDriver: true,
+        }),
+        Animated.timing(scanAnim, {
+          toValue: 0,
+          duration: 1500,
+          easing: Easing.linear,
+          useNativeDriver: true,
+        }),
+      ]),
+    );
+    anim.start();
 
-      return () => {
-        anim.stop();
-        pulse.stop();
-      };
-    }
-  }, [analyzing]);
+    const pulse = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulseAnim, {
+          toValue: 1.08,
+          duration: 600,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.timing(pulseAnim, {
+          toValue: 1,
+          duration: 600,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+      ]),
+    );
+    pulse.start();
+
+    return () => {
+      anim.stop();
+      pulse.stop();
+    };
+  }, [analyzing, scanAnim, pulseAnim]);
+
+  // ── 图片选取 ──────────────────────────────────────────
 
   const handlePickImage = async () => {
     const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
@@ -159,31 +180,36 @@ export default function ScanScreen() {
     }
   };
 
+  // ── 识别流程 ──────────────────────────────────────────
+
   const startAnalysis = async (uri: string) => {
     setAnalyzing(true);
     try {
-      const result = await simulateRecognition(uri);
+      const serverResult = await apiRecognize(uri);
+      const fullResult: ScanResult = { ...serverResult, imageUri: uri };
       router.replace({
         pathname: '/scan-result',
-        params: { result: JSON.stringify(result) },
+        params: { result: JSON.stringify(fullResult) },
       });
-    } catch {
-      Alert.alert('识别失败', '请重试');
+    } catch (err: any) {
+      Alert.alert('识别失败', err.message || '请检查网络后重试');
       setAnalyzing(false);
     }
   };
 
+  // ── UI ─────────────────────────────────────────────────
+
   return (
     <View style={styles.container}>
       {!imageUri ? (
-        /* Select photo */
+        /* ── 选择照片 ── */
         <View style={styles.pickSection}>
           <View style={styles.pickIconWrap}>
             <Ionicons name="camera-outline" size={64} color={PRIMARY} />
           </View>
           <Text style={styles.pickTitle}>拍照识别猫咪</Text>
           <Text style={styles.pickDesc}>
-            拍摄或选择一张猫咪照片，AI将自动识别品种{'\n'}
+            拍摄或选择一张猫咪照片，AI 将自动识别品种{'\n'}
             并依据 CFA/TICA 猫赛标准进行多维度评估
           </Text>
           <View style={styles.pickButtons}>
@@ -213,7 +239,7 @@ export default function ScanScreen() {
           </View>
         </View>
       ) : (
-        /* Analyzing */
+        /* ── 分析中 ── */
         <View style={styles.analyzeSection}>
           <View style={styles.imageContainer}>
             <Image
@@ -271,6 +297,8 @@ export default function ScanScreen() {
     </View>
   );
 }
+
+// ── 样式（与原版一致）───────────────────────────────────
 
 const styles = StyleSheet.create({
   container: {
